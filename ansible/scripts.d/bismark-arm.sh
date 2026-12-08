@@ -23,7 +23,7 @@ trap "rm -rf ${TMP_DIR}" EXIT
 # multiqc: the system one (python3.10) picks up x86 numpy from ~/.local over NFS.
 # R is for run_bismark.py's rmarkdown QC report (methylation_bismark_initialReport.Rmd).
 ENV_SPEC="bismark=0.22.3 bowtie2=2.5.4 trim-galore=0.6.7 fastqc=0.11.9 fastq-screen=0.15.2
-  cutadapt=4.9 pandoc=2.19.2 bedtools=2.31.1 multiqc=1.28
+  cutadapt=4.9 pandoc=2.19.2 bedtools=2.31.1 multiqc=1.28 patchelf
   r-base=4.2.3 r-rmarkdown r-knitr r-ggplot2 r-gplots r-stringr r-dplyr r-reshape2 r-kableextra"
 # Recreated whenever ENV_SPEC changes
 if [ "$(cat "${PREFIX}/bismark/.spec" 2>/dev/null)" != "${ENV_SPEC}" ]; then
@@ -31,10 +31,59 @@ if [ "$(cat "${PREFIX}/bismark/.spec" 2>/dev/null)" != "${ENV_SPEC}" ]; then
     mkdir -p "${MAMBA_ROOT_PREFIX}/bin"
     curl -Ls https://micro.mamba.pm/api/micromamba/linux-aarch64/latest | tar -xj -C "${MAMBA_ROOT_PREFIX}" bin/micromamba
   fi
+  rm -rf "${PREFIX}/bismark"
   # shellcheck disable=SC2086
   "${MAMBA}" create -y -p "${PREFIX}/bismark" -c conda-forge -c bioconda ${ENV_SPEC}
   "${MAMBA}" clean -a -y
   echo "${ENV_SPEC}" > "${PREFIX}/bismark/.spec"
+fi
+
+# Conda sets relative RPATHs ($ORIGIN/../lib). When root submits with --gid=2345,
+# rgid != egid puts glibc ld.so into AT_SECURE=1 mode, which ignores $ORIGIN and breaks
+# java (libjli.so), bedtools (libstdc++.so.6), and perl (libperl.so). Expand $ORIGIN to
+# resolved absolute paths and keep DT_RPATH (--force-rpath) for transitive loads.
+if [ ! -f "${PREFIX}/bismark/.rpath-fixed" ]; then
+  /usr/bin/python3 - "${PREFIX}/bismark" <<'PY'
+import os
+import shutil
+import subprocess
+import sys
+
+root = os.path.realpath(sys.argv[1])
+patchelf = os.path.join(root, "bin", "patchelf")
+patched = 0
+for dirpath, _, filenames in os.walk(root, followlinks=False):
+    for name in filenames:
+        path = os.path.join(dirpath, name)
+        if os.path.islink(path):
+            continue
+        try:
+            with open(path, "rb") as fh:
+                if fh.read(4) != b"\x7fELF":
+                    continue
+        except OSError:
+            continue
+        res = subprocess.run([patchelf, "--print-rpath", path], capture_output=True, text=True)
+        rpath = res.stdout.strip()
+        if res.returncode != 0 or "$ORIGIN" not in rpath:
+            continue
+        origin = os.path.dirname(os.path.realpath(path))
+        parts = [
+            os.path.normpath(p.replace("${ORIGIN}", origin).replace("$ORIGIN", origin))
+            for p in rpath.split(":") if p
+        ]
+        new_rpath = ":".join(dict.fromkeys(parts))
+        st = os.stat(path)
+        tmp = f"{path}.rpath-tmp"
+        shutil.copy2(path, tmp)
+        os.chmod(tmp, st.st_mode | 0o200)
+        subprocess.run([patchelf, "--force-rpath", "--set-rpath", new_rpath, tmp], check=True)
+        os.chmod(tmp, st.st_mode)
+        os.replace(tmp, path)
+        patched += 1
+print(f"bismark-arm.sh: expanded $ORIGIN RPATH in {patched} ELF files under {root}")
+PY
+  touch "${PREFIX}/bismark/.rpath-fixed"
 fi
 
 if [ ! -x "${PREFIX}/samtools-${SAMTOOLS_VERSION}/bin/samtools" ]; then
@@ -62,3 +111,10 @@ done
 echo "bismark-arm.sh: ${PREFIX}: bismark $(${PREFIX}/bin/bismark --version | grep -o 'v[0-9.]*' | head -1)," \
   "$(${PREFIX}/bin/samtools --version | head -1), $(${PREFIX}/bin/bedtools --version)," \
   "$(${PREFIX}/bin/R --version | head -1), seqtk $(${PREFIX}/bin/seqtk 2>&1 | grep -o 'Version: [^ ]*')"
+
+# Verify tools load shared libraries cleanly under AT_SECURE=1 (rgid != egid, matching root sbatch --gid=2345)
+if [ "$(id -u)" -eq 0 ] && command -v setpriv >/dev/null 2>&1; then
+  PATH="${PREFIX}/bin:${PATH}" setpriv --rgid 0 --egid 65534 -- sh -c \
+    'java -version >/dev/null 2>&1 && bedtools --version >/dev/null && bismark --version >/dev/null && cutadapt --version >/dev/null && multiqc --version >/dev/null && R --version >/dev/null'
+  echo "bismark-arm.sh: AT_SECURE=1 library check passed"
+fi
