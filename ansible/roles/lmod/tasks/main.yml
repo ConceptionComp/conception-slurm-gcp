@@ -68,7 +68,7 @@
 
 - name: Ensure lmod lib dir exists
   file:
-    path: '{{paths.apps}}/lmod/{{lmod_version}}/lib'
+    path: '{{lmod_paths.build}}/lib'
     state: directory
 
 - name: Find system lfs.so (native architecture from lua-filesystem apt package)
@@ -78,7 +78,7 @@
 
 - name: Replace lmod lfs.so with system native version
   shell: |
-    LIB_DIR={{paths.apps}}/lmod/{{lmod_version}}/lib
+    LIB_DIR={{lmod_paths.build}}/lib
     rm -f $LIB_DIR/lfs.so $LIB_DIR/lfs.so.1 $LIB_DIR/lfs.so.1.0.1
     ln -sf {{ system_lfs_path.stdout }} $LIB_DIR/lfs.so
   when: system_lfs_path.stdout != ""

@@ -27,7 +27,7 @@
     - tcl-dev
     state: present
 
-- name: Install luaposix via luarocks (Ubuntu 22.04 apt package missing C extension submodules)
-  shell: luarocks --lua-version 5.3 install luaposix
+- name: Install luaposix via luarocks (Ubuntu 22.04 apt package missing C extension submodules; >37.0 removed posix.stat)
+  shell: luarocks --lua-version 5.3 install luaposix 36.3-1
   args:
     creates: /usr/local/lib/lua/5.3/posix/ctype.so

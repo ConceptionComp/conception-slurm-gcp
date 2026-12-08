@@ -42,16 +42,23 @@ fi
 # rgid != egid puts glibc ld.so into AT_SECURE=1 mode, which ignores $ORIGIN and breaks
 # java (libjli.so), bedtools (libstdc++.so.6), and perl (libperl.so). Expand $ORIGIN to
 # resolved absolute paths and keep DT_RPATH (--force-rpath) for transitive loads.
+# Short symlink (${PREFIX}/lib -> bismark/lib) lets patchelf update lld-linked binaries
+# with non-contiguous SHT_NOTE sections (e.g. KaleidoApp/bin/kaleido) in-place when
+# growing .dynstr would fail.
+ln -sfn "${PREFIX}/bismark/lib" "${PREFIX}/lib"
 if [ ! -f "${PREFIX}/bismark/.rpath-fixed" ]; then
-  /usr/bin/python3 - "${PREFIX}/bismark" <<'PY'
+  /usr/bin/python3 - "${PREFIX}/bismark" "${PREFIX}/lib" <<'PY'
 import os
 import shutil
 import subprocess
 import sys
 
 root = os.path.realpath(sys.argv[1])
+short_lib = sys.argv[2]
+root_lib = os.path.join(root, "lib")
 patchelf = os.path.join(root, "bin", "patchelf")
 patched = 0
+skipped = 0
 for dirpath, _, filenames in os.walk(root, followlinks=False):
     for name in filenames:
         path = os.path.join(dirpath, name)
@@ -72,16 +79,35 @@ for dirpath, _, filenames in os.walk(root, followlinks=False):
             os.path.normpath(p.replace("${ORIGIN}", origin).replace("$ORIGIN", origin))
             for p in rpath.split(":") if p
         ]
-        new_rpath = ":".join(dict.fromkeys(parts))
+        candidates = [":".join(dict.fromkeys(parts))]
+        short_parts = [short_lib if p == root_lib else p for p in parts]
+        short_rpath = ":".join(dict.fromkeys(short_parts))
+        if short_rpath != candidates[0]:
+            candidates.append(short_rpath)
         st = os.stat(path)
         tmp = f"{path}.rpath-tmp"
-        shutil.copy2(path, tmp)
-        os.chmod(tmp, st.st_mode | 0o200)
-        subprocess.run([patchelf, "--force-rpath", "--set-rpath", new_rpath, tmp], check=True)
-        os.chmod(tmp, st.st_mode)
-        os.replace(tmp, path)
-        patched += 1
-print(f"bismark-arm.sh: expanded $ORIGIN RPATH in {patched} ELF files under {root}")
+        applied = False
+        last_err = ""
+        for cand in candidates:
+            shutil.copy2(path, tmp)
+            os.chmod(tmp, st.st_mode | 0o200)
+            p2 = subprocess.run(
+                [patchelf, "--force-rpath", "--set-rpath", cand, tmp],
+                capture_output=True,
+                text=True,
+            )
+            if p2.returncode == 0:
+                os.chmod(tmp, st.st_mode)
+                os.replace(tmp, path)
+                patched += 1
+                applied = True
+                break
+            last_err = p2.stderr.strip()
+            os.unlink(tmp)
+        if not applied:
+            skipped += 1
+            print(f"bismark-arm.sh: warning: skipped patchelf on {path}: {last_err}", file=sys.stderr)
+print(f"bismark-arm.sh: expanded $ORIGIN RPATH in {patched} ELF files under {root} (skipped {skipped})")
 PY
   touch "${PREFIX}/bismark/.rpath-fixed"
 fi
@@ -114,7 +140,7 @@ echo "bismark-arm.sh: ${PREFIX}: bismark $(${PREFIX}/bin/bismark --version | gre
 
 # Verify tools load shared libraries cleanly under AT_SECURE=1 (rgid != egid, matching root sbatch --gid=2345)
 if [ "$(id -u)" -eq 0 ] && command -v setpriv >/dev/null 2>&1; then
-  PATH="${PREFIX}/bin:${PATH}" setpriv --rgid 0 --egid 65534 -- sh -c \
+  PATH="${PREFIX}/bin:${PATH}" setpriv --rgid 0 --egid 65534 --keep-groups -- sh -c \
     'java -version >/dev/null 2>&1 && bedtools --version >/dev/null && bismark --version >/dev/null && cutadapt --version >/dev/null && multiqc --version >/dev/null && R --version >/dev/null'
   echo "bismark-arm.sh: AT_SECURE=1 library check passed"
 fi
